@@ -1,6 +1,7 @@
 // Production encoders against independent wire fixtures, and delivery against controlled HTTP outcomes and time.
 // Check throws instead of asserting, so one run reports every failing case.
 
+#include "sync/firehose.h"
 #include "sync/journal.h"
 #include "sync/sync.h"
 
@@ -1466,7 +1467,7 @@ std::string OrderListBytes(const std::vector<std::string>& orders)
 {
   content::Orders list;
   for (const auto& order : orders)
-    list.add_orders_()->ParseFromString(order);
+    Check(list.add_orders_()->ParseFromString(order), "order fixture parsed");
   return list.SerializeAsString();
 }
 void StoreOrderLists()
@@ -3138,6 +3139,141 @@ void ProtobufJournals()
         "a body without a battle report group is refused");
   Check(!JournalFromProtobuf(BattleReportBody(game::JournalResponse{})), "a journal without an id is refused");
 }
+
+void FirehoseDiscovery()
+{
+  namespace fh = firehose;
+
+  // Default disabled, discovery mode, strict allowlists (T240 §6, T245).
+  const SyncConfig defaults;
+  Check(!defaults.firehose, "firehose is off by default");
+  Check(defaults.firehose_mode == "discovery", "firehose defaults to discovery");
+  Check(defaults.firehose_services == "game,platform", "firehose services allowlist defaults to game and platform");
+  Check(defaults.firehose_include_groups == "*", "firehose include allowlist defaults to all groups");
+  Check(defaults.firehose_exclude_groups.empty(), "firehose exclude list is empty by default");
+  Check(!fh::EnabledFor(defaults, "game", "UserProfiles", 0), "firehose is inactive when disabled");
+
+  SyncConfig cfg = defaults;
+  cfg.firehose   = true;
+  Check(fh::EnabledFor(cfg, "game", "UserProfiles", 0), "discovery observes an allowed group");
+  Check(fh::EnabledFor(cfg, "platform", "StoreOffers", 2), "discovery observes platform groups");
+  Check(!fh::EnabledFor(cfg, "other", "UserProfiles", 0), "unlisted services are refused");
+
+  // Strict allowlist: include restricts, exclude always wins, names and ordinals are accepted case-insensitively.
+  cfg.firehose_services       = "game";
+  cfg.firehose_include_groups = "userprofiles, 1";
+  cfg.firehose_exclude_groups = "";
+  Check(fh::EnabledFor(cfg, "game", "UserProfiles", 0), "name in include is allowed");
+  Check(fh::EnabledFor(cfg, "game", "HullSpecs", 1), "ordinal in include is allowed");
+  Check(!fh::EnabledFor(cfg, "game", "ResourceSpecs", 2), "group outside include is refused");
+  Check(!fh::EnabledFor(cfg, "platform", "UserProfiles", 0), "service outside include is refused");
+  cfg.firehose_exclude_groups = "HullSpecs";
+  Check(!fh::EnabledFor(cfg, "game", "HullSpecs", 1), "exclude by name wins over ordinal include");
+  cfg.firehose_exclude_groups = "1";
+  Check(!fh::EnabledFor(cfg, "game", "HullSpecs", 1), "exclude by ordinal wins over include");
+  Check(fh::EnabledFor(cfg, "game", "UserProfiles", 0), "unexcluded group remains allowed");
+  cfg.firehose_include_groups = "";
+  Check(!fh::EnabledFor(cfg, "game", "UserProfiles", 0), "an empty include list allows nothing");
+  cfg.firehose_include_groups = "*";
+  cfg.firehose_exclude_groups = "*";
+  Check(!fh::EnabledFor(cfg, "game", "UserProfiles", 0), "an exclude wildcard denies all groups");
+  cfg.firehose_exclude_groups = "";
+  cfg.firehose_mode           = "capture";
+  Check(!fh::EnabledFor(cfg, "game", "UserProfiles", 0), "capture mode waits for its own ticket");
+
+  // Kind names come from the game's own enum catalog, with numeric fallback for unknown ordinals.
+  Check(fh::GameKindLabel(EntityGroup::Kind::UserProfiles) == "UserProfiles", "game kind name matches the catalog");
+  Check(fh::GameKindLabel(EntityGroup::Kind::ResearchConfig) == "ResearchConfig", "highest game kind is named");
+  Check(fh::GameKindLabel(static_cast<EntityGroup::Kind>(99999)) == "kind_99999",
+        "unknown game kind falls back to ordinal");
+  Check(fh::PlatformKindLabel(PlatformEntityGroup::Kind::StoreOffers) == "StoreOffers",
+        "platform kind name matches the catalog");
+  Check(fh::PlatformKindLabel(static_cast<PlatformEntityGroup::Kind>(999)) == "kind_999",
+        "unknown platform kind falls back to ordinal");
+
+  // Discovery metadata carries no payload, credentials, tokens or cookies.
+  fh::Event ev;
+  ev.service         = "game";
+  ev.entity_group    = "UserProfiles";
+  ev.entity_group_id = 0;
+  ev.bytes           = "abc";
+  ev.generation      = store.Generation();
+  ev.sequence        = 7;
+  const auto record  = fh::MakeDiscoveryRecord(ev, 3);
+  Check(record["mode"] == "discovery", "mode is discovery");
+  Check(record["schema_version"] == 1, "schema version is set");
+  Check(record["service"] == "game", "service is set");
+  Check(record["entity_group"] == "UserProfiles", "entity group name is set");
+  Check(record["entity_group_id"] == 0, "entity group ordinal is set");
+  Check(record["message_type"] == "UserProfiles", "message type is set");
+  Check(record["payload_size"] == 3, "payload size is set");
+  Check(record["payload_sha256"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "payload SHA-256 is correct");
+  Check(record["frequency"] == 3, "frequency counter is set");
+  Check(record["session_sequence"] == 7, "session sequence is set");
+  Check(record["timestamp"].is_number_integer(), "timestamp is set");
+  Check(!record.contains("payload") && !record.contains("encoding") && !record.contains("token")
+            && !record.contains("cookie"),
+        "discovery never includes payload or secrets");
+
+  // Regression: firehose=false produces no firehose traffic, even with every other category enabled.
+  auto previous              = settings->options;
+  settings->options          = Options();
+  settings->options.firehose = false;
+  auto target                = Target();
+  {
+    RecordSet none;
+    Publish(Stream::kFirehose, std::move(none), store.Generation(), Update::kMerge);
+  }
+  Check(!target.Next(store, now), "no firehose traffic when disabled");
+
+  // Enabled: the discovery record reaches the configured target via the existing upload path, with type=firehose.
+  settings->options.firehose = true;
+  RecordSet records;
+  json key;
+  key["session_sequence"] = ev.sequence;
+  records.emplace(key, record);
+  Publish(Stream::kFirehose, std::move(records), store.Generation(), Update::kMerge);
+  const auto sent = Send(target);
+  Check(sent.size() == 1 && sent[0]["type"] == "firehose" && sent[0]["mode"] == "discovery",
+        "discovery events are uploaded with type=firehose and mode=discovery");
+  Check(sent[0]["payload_sha256"] == record["payload_sha256"] && !sent[0].contains("payload"),
+        "uploaded discovery event keeps the hash and has no payload");
+  Check(!target.Next(store, now), "an acknowledged discovery event is sent once");
+  settings->options = previous;
+}
+
+void FirehoseQueue()
+{
+  namespace fh = firehose;
+  fh::Reset();
+  const auto before = fh::DroppedForTest();
+  Check(fh::QueuedBytesForTest() == 0, "reset empties the queue");
+  Check(fh::kMaxPayloadBytes == 1024 * 1024, "payload cap is 1 MiB");
+
+  for (int i = 0; i < 300; ++i) {
+    fh::Event ev;
+    ev.service    = "game";
+    ev.bytes      = "x";
+    ev.generation = 42;
+    Check(fh::Enqueue(std::move(ev)), "small events fit the queue");
+  }
+  Check(fh::DroppedForTest() == before + 44, "overflow drops the oldest events");
+  Check(fh::QueuedBytesForTest() == 256, "queue tracks owned bytes");
+
+  // A session change discards the previous session's queued events.
+  fh::Event next;
+  next.service    = "game";
+  next.bytes      = "y";
+  next.generation = 43;
+  Check(fh::Enqueue(std::move(next)), "new session event is accepted");
+  const auto batch = fh::WaitDrain();
+  Check(batch.size() == 1 && batch[0].generation == 43 && batch[0].sequence == 1,
+        "session change resets queued events and sequence");
+  Check(fh::Enqueue(fh::Event{.service = "game", .bytes = "normal", .generation = 43}),
+        "normal event after drain is accepted");
+  fh::Reset();
+}
 } // namespace
 
 // Stand-ins for config.cc, sync.cc, battlelogs.cc and fleets.cc, which this test does not link: no threads, no game,
@@ -3245,6 +3381,8 @@ int main()
   run("event text buckets", EventTextBuckets);
   run("event text deltas", EventTextDeltas);
   run("event text language", EventTextLanguage);
+  run("firehose discovery", FirehoseDiscovery);
+  run("firehose queue", FirehoseQueue);
   if (!failures)
     std::cout << "Sync wire and delivery tests passed\n";
   return failures ? 1 : 0;

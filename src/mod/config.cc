@@ -121,6 +121,15 @@ constexpr Choice<NotificationSound> kNotificationSounds[] = {
     {"quiet", NotificationSound::kSoft},      {"repaired", NotificationSound::kRepair},
 };
 
+std::string ParseFirehoseMode(std::string_view raw, std::string_view section)
+{
+  const auto mode = AsciiStrToLower(StripAsciiWhitespace(raw));
+  if (mode == "discovery" || mode == "capture")
+    return std::string(mode);
+  spdlog::warn("invalid config value {}.firehose_mode: '{}'; using discovery", section, mode);
+  return "discovery";
+}
+
 constexpr std::string_view kKnownFactions[] = {"federation", "klingon", "romulan"};
 
 // --- Reading ---
@@ -361,9 +370,25 @@ void ReadSyncTargets(Reader& reader, std::map<std::string, SyncTargetConfig>& sy
     SyncTargetConfig target{defaults, *url, *token};
     target.proxy      = (*values)["proxy"].value<std::string>().value_or(target.proxy);
     target.verify_ssl = (*values)["verify_ssl"].value<bool>().value_or(target.verify_ssl);
+    if (const auto mode = (*values)["firehose_mode"].value<std::string>())
+      target.firehose_mode = ParseFirehoseMode(*mode, section);
+    const auto firehose_string = [&](const char* key, const std::string& fallback) {
+      return (*values)[key].value<std::string>().value_or(fallback);
+    };
+    target.firehose_services       = firehose_string("firehose_services", target.firehose_services);
+    target.firehose_include_groups = firehose_string("firehose_include_groups", target.firehose_include_groups);
+    target.firehose_exclude_groups = firehose_string("firehose_exclude_groups", target.firehose_exclude_groups);
 
     toml::table effective{
-        {"url", target.url}, {"token", target.token}, {"proxy", target.proxy}, {"verify_ssl", target.verify_ssl}};
+        {"url", target.url},
+        {"token", target.token},
+        {"proxy", target.proxy},
+        {"verify_ssl", target.verify_ssl},
+        {"firehose_mode", target.firehose_mode},
+        {"firehose_services", target.firehose_services},
+        {"firehose_include_groups", target.firehose_include_groups},
+        {"firehose_exclude_groups", target.firehose_exclude_groups},
+    };
     for (const auto& [key, member, old_name] : SyncOptions) {
       const auto read_as = values->contains(key) || old_name.empty() ? key : old_name;
       target.*member     = (*values)[read_as].value<bool>().value_or(target.*member);
@@ -372,8 +397,8 @@ void ReadSyncTargets(Reader& reader, std::map<std::string, SyncTargetConfig>& sy
 
     // TOML table keys are unique, so every target is new here.
     effective_targets.insert_or_assign(name.str(), std::move(effective));
-    spdlog::debug("config {} = url {}, token {}, proxy '{}', verify_ssl {}", section, target.url,
-                  MaskToken(target.token), target.proxy, target.verify_ssl);
+    spdlog::debug("config {} = url {}, token {}, proxy '{}', verify_ssl {}, firehose {}", section, target.url,
+                  MaskToken(target.token), target.proxy, target.verify_ssl, target.firehose);
     sync_targets.emplace(name.str(), std::move(target));
   }
 }
@@ -1076,6 +1101,12 @@ void Config::Read(const toml::table& file, toml::table& effective, bool log_valu
   SyncConfig sync_defaults;
   r.Read("sync", "proxy", sync_defaults.proxy);
   r.Read("sync", "verify_ssl", sync_defaults.verify_ssl);
+  sync_defaults.firehose_mode = ParseFirehoseMode(
+      r.Get<std::string>("sync", "firehose_mode", sync_defaults.firehose_mode), "sync");
+  r.Record("sync", "firehose_mode", sync_defaults.firehose_mode);
+  r.Read("sync", "firehose_services", sync_defaults.firehose_services);
+  r.Read("sync", "firehose_include_groups", sync_defaults.firehose_include_groups);
+  r.Read("sync", "firehose_exclude_groups", sync_defaults.firehose_exclude_groups);
   for (const auto& [key, member, old_name] : SyncOptions)
     if (old_name.empty())
       r.Read("sync", key, sync_defaults.*member);
@@ -1086,7 +1117,12 @@ void Config::Read(const toml::table& file, toml::table& effective, bool log_valu
   r.Retired("sync.file", "capture sync output with a local HTTP server instead");
 
   // The global options carry [sync]'s proxy and verify_ssl, and for each category whether any target wants it.
-  sync->options = {.proxy = sync_defaults.proxy, .verify_ssl = sync_defaults.verify_ssl};
+  sync->options = {.proxy                   = sync_defaults.proxy,
+                   .verify_ssl              = sync_defaults.verify_ssl,
+                   .firehose_mode           = sync_defaults.firehose_mode,
+                   .firehose_services       = sync_defaults.firehose_services,
+                   .firehose_include_groups = sync_defaults.firehose_include_groups,
+                   .firehose_exclude_groups = sync_defaults.firehose_exclude_groups};
   for (const auto& [key, member, old_name] : SyncOptions)
     sync->options.*member =
         std::ranges::any_of(sync->targets | std::views::values, [&](const auto& target) { return target.*member; });

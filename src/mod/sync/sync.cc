@@ -9,6 +9,7 @@
 
 #include "features/features.h"
 #include "file.h"
+#include "sync/firehose.h"
 
 #include "game/app.h"
 #include "game/server.h"
@@ -18,6 +19,7 @@
 #include <il2cpp/il2cpp.h>
 
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace data_sync
@@ -56,21 +58,44 @@ namespace
     }
   }
 
+  void ObserveFirehose(std::string_view service, std::string_view group, int32_t group_id,
+                       std::span<const uint8_t> bytes, uint64_t generation)
+  {
+    auto sync = Config::Sync::Get();
+    if (!sync || !sync->options.firehose)
+      return;
+    if (!firehose::EnabledFor(sync->options, service, group, group_id))
+      return;
+    if (bytes.empty() || bytes.size() > firehose::kMaxPayloadBytes)
+      return;
+    firehose::Event ev;
+    ev.service         = std::string(service);
+    ev.entity_group    = std::string(group);
+    ev.entity_group_id = group_id;
+    ev.bytes.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    ev.generation = generation;
+    firehose::Enqueue(std::move(ev));
+  }
+
   // Runs on the game thread: copies the bytes out and leaves the work to the processing thread.
   void HandleEntityGroup(EntityGroup* entity_group)
   {
     auto* group = entity_group ? entity_group->Group() : nullptr;
     if (!group)
       return;
-    const auto type    = entity_group->Type();
+    const auto type       = entity_group->Type();
+    const auto bytes      = group->Span();
+    const auto generation = SessionGeneration();
+    // Opt-in firehose discovery (T245): metadata only, before the normal drop so unhandled groups are still observable.
+    ObserveFirehose("game", firehose::GameKindLabel(type), static_cast<int32_t>(type), bytes, generation);
+
     const auto process = ProcessorFor(type);
     // UserProfiles also carries the local player's own record, stored like every category for the targets that
     // sync the profile.
     const bool own_profile = type == EntityGroup::Kind::UserProfiles;
     if (!process && !own_profile)
       return;
-    const auto bytes = group->Span();
-    Input      input{.generation = SessionGeneration(), .bytes = {bytes.begin(), bytes.end()}};
+    Input input{.generation = generation, .bytes = {bytes.begin(), bytes.end()}};
     // A map response can be another player's Haven, and a profiles response lists other players; the processors keep
     // only the local player's.
     if (type == EntityGroup::Kind::PlanetaryMapResponse || own_profile) {
@@ -114,8 +139,9 @@ namespace
   // other players, are never used, logged or sent.
   void HandlePlatformResponse(PlatformServiceResponse* response)
   {
-    const auto  config  = Config::Sync::Get();
-    const auto& options = config->options;
+    const auto  config     = Config::Sync::Get();
+    const auto& options    = config->options;
+    const auto  generation = SessionGeneration();
     for (auto* entity_group : il2cpp::Items(response->EntityGroups())) {
       if (!entity_group)
         continue;
@@ -123,6 +149,12 @@ namespace
       const bool order_kind =
           kind == PlatformEntityGroup::Kind::OrderVirtualGood || kind == PlatformEntityGroup::Kind::OrdersVirtualGood;
       const auto event_processor = EventProcessor(kind);
+
+      // Opt-in firehose discovery (T245): metadata only, no payload/auth fields emitted.
+      if (auto* group = entity_group->Group())
+        ObserveFirehose("platform", firehose::PlatformKindLabel(kind), static_cast<int32_t>(kind), group->Span(),
+                        generation);
+
       if (event_processor && !options.events)
         continue;
       auto* group = kind == PlatformEntityGroup::Kind::StoreOffers || order_kind || event_processor
@@ -132,7 +164,7 @@ namespace
         continue;
       const auto bytes = group->Span();
       const auto push  = [&](Processor process) {
-        pending_jobs.Push({process, {.generation = SessionGeneration(), .bytes = {bytes.begin(), bytes.end()}}});
+        pending_jobs.Push({process, {.generation = generation, .bytes = {bytes.begin(), bytes.end()}}});
       };
       if (event_processor) {
         push(event_processor);
@@ -200,6 +232,7 @@ namespace
       state.session.session_id = std::move(id);
       state.generation         = state.records.Generation();
     }
+    firehose::Reset();
     state.ready.notify_all();
     original(_this, game_server_url, gateway_server_url, session_id, server_region);
   }
@@ -249,6 +282,48 @@ namespace
 
     std::thread(RunJobs).detach();
     std::thread(RunBattleLogs).detach();
+    std::thread([] {
+      std::unordered_map<std::string, uint64_t> counters;
+      uint64_t counter_generation = 0;
+      constexpr size_t kMaxCounters = 4096;
+      for (;;) {
+        auto batch = firehose::WaitDrain();
+        if (batch.empty())
+          continue;
+
+        auto sync = Config::Sync::Get();
+        if (!sync || !sync->options.firehose)
+          continue;
+        const auto& cfg = sync->options;
+        if (!cfg.firehose || cfg.firehose_mode != "discovery")
+          continue;
+
+        RecordSet records;
+        uint64_t generation = 0;
+        for (auto& ev : batch) {
+          if (generation == 0)
+            generation = ev.generation;
+          if (ev.generation != generation)
+            continue;
+          if (!firehose::EnabledFor(cfg, ev.service, ev.entity_group, ev.entity_group_id))
+            continue;
+          if (ev.generation != counter_generation) {
+            counters.clear();
+            counter_generation = ev.generation;
+          }
+          const std::string counter_key = ev.service + ":" + ev.entity_group;
+          if (counters.size() >= kMaxCounters && !counters.contains(counter_key))
+            counters.clear();
+          const auto freq = ++counters[counter_key];
+          json record = firehose::MakeDiscoveryRecord(ev, freq);
+          json key;
+          key["session_sequence"] = ev.sequence;
+          records.emplace(std::move(key), std::move(record));
+        }
+        if (!records.empty() && generation == SessionGeneration())
+          Publish(Stream::kFirehose, std::move(records), generation, Update::kMerge);
+      }
+    }).detach();
     FollowSettings();
     return true;
   }

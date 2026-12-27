@@ -80,6 +80,8 @@ namespace
       Spec{Stream::kTerritories, &SyncConfig::territories, "territory", FullSync::kInitial, "lost_territory",
            "territory_id"},
       Spec{Stream::kTraits, &SyncConfig::traits, "trait"},
+      // Opt-in traffic metadata (T245). Journaled so records stay bounded; each event is delivered once.
+      Spec{Stream::kFirehose, &SyncConfig::firehose, "firehose", FullSync::kNever, nullptr, nullptr, kRecentFirehose},
   };
   // Indexed by Stream.
   static_assert(kStreams.size() == static_cast<size_t>(Stream::kCount));
