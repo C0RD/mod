@@ -236,6 +236,9 @@ enum class Stream {
   kTech,
   kTerritories,
   kTraits,
+  // Opt-in metadata about server response traffic (T245 discovery, T246 capture). Never carries payload bytes in
+  // discovery mode.
+  kFirehose,
   kCount
 };
 
@@ -253,6 +256,8 @@ inline constexpr size_t kRecentBattles = 300;
 inline constexpr size_t kRecentFleetChanges = 300;
 // Purchase results are a journal as well: each is delivered once, and only the recent ones are kept.
 inline constexpr size_t kRecentStoreOrders = 300;
+// Firehose discovery events are opt-in metadata; keep recent ones only so RAM stays bounded.
+inline constexpr size_t kRecentFirehose = 300;
 
 // The battle journals one target has acknowledged, kept across sessions so a login does not send it, or fetch from
 // the game server, what it already holds. Most recent last. The fingerprint identifies the endpoint they were
